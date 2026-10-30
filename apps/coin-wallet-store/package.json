@@ -1,0 +1,15 @@
+{
+  "name": "coin-wallet-store",
+  "version": "1.0.0",
+  "description": "KLYRO UPI Store — Official Gateway Showcase & E-Commerce Demo Store integrated with KLYRO UPI",
+  "type": "module",
+  "main": "./src/index.js",
+  "scripts": {
+    "start": "node src/index.js",
+    "test": "node --test src/__tests__/**/*.test.js"
+  },
+  "dependencies": {
+    "@klyro/common": "*",
+    "@klyro/merchant-sdk": "*"
+  }
+}

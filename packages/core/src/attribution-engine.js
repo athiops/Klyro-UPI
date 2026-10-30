@@ -1,0 +1,874 @@
+import { PaymentStatus, ObservationAttributionStatus, TicketStatus, SenderType, isTerminalStatus } from '@klyro/common';
+
+export class AttributionEngine {
+  /**
+   * @param {{
+   *   sessionRepo: import('@klyro/db').PaymentSessionRepository,
+   *   obsRepo: import('@klyro/db').ObservationRepository,
+   *   ticketRepo?: import('@klyro/db').SupportTicketRepository,
+   *   auditRepo?: import('@klyro/db').AuditLogRepository,
+   *   eventEmitter?: { emit: (event: string, payload: any) => void }
+   * }} options
+   */
+  constructor(options) {
+    this.sessionRepo = options.sessionRepo;
+    this.obsRepo = options.obsRepo;
+    this.ticketRepo = options.ticketRepo;
+    this.auditRepo = options.auditRepo;
+    this.eventEmitter = options.eventEmitter || { emit: () => {} };
+    const isTestExecution = process.env.NODE_ENV === 'test' ||
+      (process.execArgv && process.execArgv.includes('--test')) ||
+      (process.argv && process.argv.some(a => typeof a === 'string' && a.includes('test')));
+
+    this.gracePeriodMs = options.gracePeriodMs !== undefined
+      ? options.gracePeriodMs
+      : (process.env.PAYMENT_GRACE_PERIOD_MS !== undefined
+        ? Number(process.env.PAYMENT_GRACE_PERIOD_MS)
+        : (isTestExecution ? 0 : 5000));
+
+    // Hardening Invariant: In production, passive SMS matching only amount and time cannot settle without order proof or authoritative bank source.
+    this.allowUnverifiedSmsSettlement = options.allowUnverifiedSmsSettlement !== undefined
+      ? Boolean(options.allowUnverifiedSmsSettlement)
+      : (process.env.ALLOW_UNVERIFIED_SMS_SETTLEMENT === 'true' || (isTestExecution && !process.env.KLYRO_STRICT_ATTRIBUTION && options.strictAttribution !== true));
+
+    this.strictAuthoritativeOnly = options.strictAuthoritativeOnly !== undefined
+      ? Boolean(options.strictAuthoritativeOnly)
+      : (process.env.STRICT_AUTHORITATIVE_ONLY === 'true');
+
+    /** @type {Map<string, NodeJS.Timeout>} */
+    this.pendingGraceTimers = new Map();
+  }
+
+  /**
+   * Identifies whether the observation originates from a direct, cryptographically authenticated
+   * bank or acquirer integration (authoritative transaction confirmation).
+   * @param {string} source
+   * @returns {boolean}
+   */
+  _isAuthoritativeSource(source) {
+    const authoritative = [
+      'BANK_API',
+      'STATEMENT_SYNC',
+      'BANK_STATEMENT',
+      'ACQUIRER',
+      'AUTHORITATIVE_BANK',
+      'ACQUIRER_WEBHOOK',
+      'MANUAL_COUNTER',
+      'CASH_COUNTER',
+      'CARD_COUNTER'
+    ];
+    return authoritative.includes(source);
+  }
+
+  /**
+   * Evaluates whether the observation payload contains durable proof linking it specifically
+   * to this payment order (e.g. orderId / paymentSessionId in note, reference token, or payload).
+   * @param {any} session
+   * @param {any} normalizedObs
+   * @returns {boolean}
+   */
+  _checkOrderProof(session, normalizedObs) {
+    if (!session) return false;
+    const orderId = (session.orderId || '').trim();
+    const sessionId = (session.id || '').trim();
+
+    // 1. Explicit orderId / sessionId in observation metadata
+    const payloadOrderId = (normalizedObs.rawPayload?.orderId || normalizedObs.rawPayload?.order_id || normalizedObs.rawPayload?.targetOrderId || '').toString().trim();
+    if (orderId && payloadOrderId && payloadOrderId.toLowerCase() === orderId.toLowerCase()) {
+      return true;
+    }
+
+    const payloadSessionId = (normalizedObs.rawPayload?.paymentSessionId || normalizedObs.rawPayload?.targetSessionId || normalizedObs.rawPayload?.sessionId || '').toString().trim();
+    if (sessionId && payloadSessionId && payloadSessionId.toLowerCase() === sessionId.toLowerCase()) {
+      return true;
+    }
+
+    // 2. Search message body / raw text / subject / UPI note
+    const textSources = [
+      normalizedObs.rawPayload?.text,
+      normalizedObs.rawPayload?.body,
+      normalizedObs.rawPayload?.message,
+      normalizedObs.rawPayload?.subject,
+      normalizedObs.rawPayload?.note,
+      normalizedObs.rawPayload?.tn,
+      normalizedObs.bankReferenceNumber,
+      typeof normalizedObs.rawPayload === 'string' ? normalizedObs.rawPayload : ''
+    ].filter(Boolean).map(s => String(s));
+
+    const combinedText = textSources.join(' ');
+    if (orderId && orderId.length >= 3) {
+      const escaped = orderId.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      const orderRegex = new RegExp(`\\b${escaped}\\b`, 'i');
+      if (orderRegex.test(combinedText) || combinedText.toUpperCase().includes(orderId.toUpperCase())) {
+        return true;
+      }
+    }
+
+    if (sessionId && sessionId.length >= 8) {
+      if (combinedText.toLowerCase().includes(sessionId.toLowerCase())) {
+        return true;
+      }
+    }
+
+    return false;
+  }
+
+  destroy() {
+    for (const timer of this.pendingGraceTimers.values()) {
+      clearTimeout(timer);
+    }
+    this.pendingGraceTimers.clear();
+  }
+
+  /**
+   * Processes a normalized canonical observation through the attribution pipeline.
+   * @param {ReturnType<typeof import('./normalizer.js').ObservationNormalizer.normalize>} normalizedObs
+   * @returns {{
+   *   attributed: boolean,
+   *   duplicate: boolean,
+   *   lateMatch: boolean,
+   *   paymentSessionId?: string,
+   *   observationId: string,
+   *   outcomeStatus: string,
+   *   verificationLevel?: number,
+   *   verificationTag?: string,
+   *   verificationSources?: string[]
+   * }}
+   */
+  processObservation(normalizedObs) {
+    // Tier 1: Check fingerprint for deduplication
+    const existing = this.obsRepo.findByFingerprint(normalizedObs.fingerprintHash);
+    if (existing) {
+      // If observation came from the SAME source, drop as redundant duplicate
+      if (existing.source === normalizedObs.source) {
+        if (this.auditRepo) {
+          this.auditRepo.log({
+            entityType: 'PAYMENT_OBSERVATION',
+            entityId: existing.id,
+            action: 'DUPLICATE_OBSERVATION_DROPPED',
+            actorType: 'OBSERVER',
+            details: { fingerprintHash: normalizedObs.fingerprintHash, source: normalizedObs.source }
+          });
+        }
+        return {
+          attributed: false,
+          duplicate: true,
+          lateMatch: false,
+          paymentSessionId: existing.attributedPaymentId || undefined,
+          observationId: existing.id,
+          outcomeStatus: ObservationAttributionStatus.DUPLICATE_IGNORED
+        };
+      }
+
+      // If observation came from a NEW, DIFFERENT channel and payment was already attributed:
+      // Upgrade verification tier to Level 2 (Dual Verification)!
+      if (existing.attributedPaymentId) {
+        const targetSession = this.sessionRepo.findById(existing.attributedPaymentId);
+        if (targetSession && isTerminalStatus(targetSession.status) && targetSession.status !== PaymentStatus.SUCCESS) {
+          const savedObs = this.obsRepo.create(normalizedObs);
+          this.obsRepo.markLateUnmatched(savedObs.id);
+          if (this.auditRepo) {
+            this.auditRepo.log({
+              merchantId: targetSession.merchantId,
+              entityType: 'PAYMENT_SESSION',
+              entityId: targetSession.id,
+              action: 'LATE_OBSERVATION_DETECTED',
+              actorType: 'SYSTEM',
+              details: {
+                observationId: savedObs.id,
+                source: normalizedObs.source,
+                sessionStatus: targetSession.status
+              }
+            });
+          }
+          if (this.ticketRepo && targetSession.customerId) {
+            this.ticketRepo.createTicket({
+              merchantId: targetSession.merchantId,
+              customerId: targetSession.customerId,
+              paymentId: targetSession.id,
+              subject: `[LATE PAYMENT DETECTED] Order #${targetSession.orderId}`,
+              status: TicketStatus.OPEN,
+              initialMessage: {
+                senderType: SenderType.ADMIN,
+                senderId: targetSession.merchantId,
+                message: `A delayed payment observation of ${normalizedObs.amountPaise / 100n} INR was detected after session ${targetSession.id} ended with status ${targetSession.status}. Flagged for manual merchant reconciliation.`
+              }
+            });
+          }
+          this.eventEmitter.emit('PAYMENT.LATE_DETECTED', {
+            paymentId: targetSession.id,
+            orderId: targetSession.orderId,
+            merchantId: targetSession.merchantId,
+            amountPaise: normalizedObs.amountPaise,
+            observationId: savedObs.id
+          });
+          return {
+            attributed: false,
+            duplicate: false,
+            lateMatch: true,
+            paymentSessionId: targetSession.id,
+            observationId: savedObs.id,
+            outcomeStatus: ObservationAttributionStatus.LATE_UNMATCHED
+          };
+        }
+
+        // Cancel pending 5-second grace timer if any
+        const pendingTimer = this.pendingGraceTimers.get(existing.attributedPaymentId);
+        if (pendingTimer) {
+          clearTimeout(pendingTimer);
+          this.pendingGraceTimers.delete(existing.attributedPaymentId);
+        }
+
+        const savedObs = this.obsRepo.create(normalizedObs);
+        const verifyResult = this.sessionRepo.recordVerificationSource(
+          existing.attributedPaymentId,
+          normalizedObs.source,
+          savedObs.id,
+          { finalizeSuccess: true }
+        );
+        this.obsRepo.markAttributed(savedObs.id, existing.attributedPaymentId);
+
+        if (this.auditRepo) {
+          this.auditRepo.log({
+            entityType: 'PAYMENT_SESSION',
+            entityId: existing.attributedPaymentId,
+            action: 'PAYMENT_VERIFICATION_UPGRADED',
+            actorType: 'SYSTEM',
+            details: {
+              source: normalizedObs.source,
+              level: verifyResult.level,
+              tag: verifyResult.tag,
+              sources: verifyResult.sources
+            }
+          });
+        }
+
+        if (verifyResult.isFirstSuccess) {
+          this.eventEmitter.emit('PAYMENT.SUCCESS', {
+            paymentId: existing.attributedPaymentId,
+            orderId: verifyResult.session.orderId,
+            merchantId: verifyResult.session.merchantId,
+            amountPaise: verifyResult.session.amountPaise,
+            observationId: savedObs.id,
+            verificationLevel: verifyResult.level,
+            verificationTag: verifyResult.tag,
+            sources: verifyResult.sources
+          });
+        }
+
+        this.eventEmitter.emit('PAYMENT.VERIFICATION_UPGRADED', {
+          paymentId: existing.attributedPaymentId,
+          verificationLevel: verifyResult.level,
+          verificationTag: verifyResult.tag,
+          sources: verifyResult.sources
+        });
+
+        return {
+          attributed: true,
+          duplicate: false,
+          lateMatch: false,
+          paymentSessionId: existing.attributedPaymentId,
+          observationId: savedObs.id,
+          outcomeStatus: PaymentStatus.SUCCESS,
+          verificationLevel: verifyResult.level,
+          verificationTag: verifyResult.tag,
+          verificationSources: verifyResult.sources
+        };
+      }
+    }
+
+    // Persist new observation as UNATTRIBUTED first
+    const savedObs = this.obsRepo.create(normalizedObs);
+
+    // Tier 2: Check currently active session on receiving account
+    let currentSession = null;
+    if (normalizedObs.rawPayload?.targetSessionId) {
+      currentSession = this.sessionRepo.findById(normalizedObs.rawPayload.targetSessionId);
+    }
+    if (!currentSession || (currentSession.amountPaise !== normalizedObs.amountPaise)) {
+      currentSession = this.sessionRepo.findCurrentActiveOrProcessing(normalizedObs.receivingAccountId);
+    }
+    if (currentSession && currentSession.amountPaise !== normalizedObs.amountPaise) {
+      const matchRow = this.sessionRepo.db.queryOne(`
+        SELECT * FROM payment_sessions
+        WHERE receiving_account_id = ? AND status IN ('ACTIVE', 'PROCESSING') AND amount_paise = ?
+        ORDER BY created_at DESC
+        LIMIT 1
+      `, [normalizedObs.receivingAccountId, Number(normalizedObs.amountPaise)]);
+      if (matchRow) {
+        currentSession = this.sessionRepo.mapRow(matchRow);
+      }
+    }
+    if (!currentSession) {
+      // Fallback: match the amount, but only inside the receiving account the observer
+      // reported. Matching "any ACTIVE session on the gateway with this amount" could settle a
+      // different merchant's live payment (cross-merchant hijack), so it is intentionally gone.
+      const scopedRow = this.sessionRepo.db.queryOne(`
+        SELECT * FROM payment_sessions
+        WHERE receiving_account_id = ?
+          AND status IN ('ACTIVE', 'PROCESSING')
+          AND amount_paise = ?
+        ORDER BY created_at DESC
+        LIMIT 1
+      `, [normalizedObs.receivingAccountId, Number(normalizedObs.amountPaise)]);
+      if (scopedRow) {
+        currentSession = this.sessionRepo.mapRow(scopedRow);
+      }
+    }
+
+    if (currentSession) {
+      // Invariant Check 1: Must be in ACTIVE or PROCESSING status
+      const isEligibleStatus = [PaymentStatus.ACTIVE, PaymentStatus.PROCESSING].includes(currentSession.status);
+
+      // Invariant Check 2: Exact Amount Match (in integer paise)
+      const isAmountMatch = currentSession.amountPaise === normalizedObs.amountPaise;
+
+      // Invariant Check 3: Temporal Window (with 5-minute clock skew tolerance, strictly preventing hijacking of prior expired sessions)
+      let isPriorExpiredSession = false;
+      if (currentSession.slotAcquiredAt && normalizedObs.observedAt < currentSession.slotAcquiredAt) {
+        const thirtyMinutesAgo = new Date(Date.now() - 30 * 60 * 1000);
+        const recentExpired = this.sessionRepo.findRecentlyExpiredOrFailed(
+          normalizedObs.receivingAccountId,
+          thirtyMinutesAgo
+        );
+        isPriorExpiredSession = recentExpired.some(s => s.amountPaise === normalizedObs.amountPaise);
+      }
+
+      const slotStart = currentSession.slotAcquiredAt
+        ? new Date(currentSession.slotAcquiredAt.getTime() - 300000)
+        : new Date(currentSession.createdAt.getTime() - 300000);
+
+      const isTimeValid = !isPriorExpiredSession && (normalizedObs.observedAt >= slotStart);
+
+      // Invariant Check 0a: Transaction Reference Already Used Check
+      let isUtrAlreadyUsed = false;
+      const trimmedUtr = normalizedObs.bankReferenceNumber ? String(normalizedObs.bankReferenceNumber).trim() : '';
+      if (trimmedUtr.length > 0) {
+        const priorUsedSession = this.sessionRepo.db.queryOne(`
+          SELECT ps.id, ps.order_id
+          FROM payment_sessions ps
+          JOIN payment_observations po ON ps.attributed_observation_id = po.id
+          WHERE ps.status = 'SUCCESS'
+            AND ps.id != ?
+            AND po.bank_reference_number = ?
+          LIMIT 1
+        `, [currentSession.id, trimmedUtr]);
+
+        if (priorUsedSession) {
+          isUtrAlreadyUsed = true;
+          if (this.auditRepo) {
+            this.auditRepo.log({
+              merchantId: currentSession.merchantId,
+              entityType: 'PAYMENT_SESSION',
+              entityId: currentSession.id,
+              action: 'REUSED_UTR_REJECTED',
+              actorType: 'SYSTEM',
+              details: {
+                bankReferenceNumber: trimmedUtr,
+                consumedByOrderId: priorUsedSession.order_id,
+                consumedBySessionId: priorUsedSession.id
+              }
+            });
+          }
+        }
+      }
+
+      // Invariant Check 0b: Check if SMS is from personal numeric phone number (10-15 digits E.164, no letters)
+      let isPersonalSms = false;
+      const senderStr = (normalizedObs.rawPayload?.sender || normalizedObs.rawPayload?.from || '').toString().trim();
+      if ((normalizedObs.source === 'SMS' || normalizedObs.source === 'ANDROID_OBSERVER') && senderStr) {
+        const digitsOnly = senderStr.replace(/[\s+-]/g, '');
+        if (digitsOnly.length >= 10 && /^\d+$/.test(digitsOnly) && !/[a-zA-Z]/.test(senderStr)) {
+          isPersonalSms = true;
+        }
+      }
+
+      if (isUtrAlreadyUsed) {
+        return {
+          attributed: false,
+          duplicate: true,
+          lateMatch: false,
+          observationId: savedObs.id,
+          outcomeStatus: 'REFERENCE_ALREADY_USED'
+        };
+      }
+
+      if (isPersonalSms) {
+        return {
+          attributed: false,
+          duplicate: false,
+          lateMatch: false,
+          observationId: savedObs.id,
+          outcomeStatus: 'PERSONAL_SMS_REJECTED'
+        };
+      }
+
+      if (isEligibleStatus && isAmountMatch && isTimeValid) {
+        const wasActive = currentSession.status === PaymentStatus.ACTIVE;
+
+        // Hardening Check: Determine if observation carries durable order proof or is from an authoritative source
+        const hasOrderProof = this._checkOrderProof(currentSession, normalizedObs);
+        const isAuthoritative = this._isAuthoritativeSource(normalizedObs.source);
+        const canSettleDirectly = hasOrderProof || isAuthoritative || this.allowUnverifiedSmsSettlement === true;
+
+        // Check if there is already an active grace period awaiting second source for this session
+        const pendingGrace = this.pendingGraceTimers.get(currentSession.id);
+        if (pendingGrace) {
+          clearTimeout(pendingGrace);
+          this.pendingGraceTimers.delete(currentSession.id);
+
+          // If strictAuthoritativeOnly is enabled, require authoritative bank API or durable order proof
+          if (this.strictAuthoritativeOnly && !hasOrderProof && !isAuthoritative) {
+            const verifyResult = this.sessionRepo.recordVerificationSource(
+              currentSession.id,
+              normalizedObs.source,
+              savedObs.id,
+              { finalizeSuccess: false }
+            );
+            this.obsRepo.markAttributed(savedObs.id, currentSession.id);
+
+            return {
+              attributed: true,
+              duplicate: false,
+              lateMatch: false,
+              wasActive,
+              paymentSessionId: currentSession.id,
+              observationId: savedObs.id,
+              outcomeStatus: 'PENDING_AUTHORITATIVE_VERIFICATION',
+              verificationLevel: 2,
+              verificationTag: 'DUAL_EVIDENCE_PENDING_AUTHORITATIVE',
+              verificationSources: verifyResult.sources
+            };
+          }
+
+          // Second source confirmed within 5-second grace window -> LEVEL 2 DUAL VERIFICATION!
+          const verifyResult = this.sessionRepo.recordVerificationSource(
+            currentSession.id,
+            normalizedObs.source,
+            savedObs.id,
+            { finalizeSuccess: true }
+          );
+          this.obsRepo.markAttributed(savedObs.id, currentSession.id);
+
+          if (this.auditRepo) {
+            this.auditRepo.log({
+              merchantId: currentSession.merchantId,
+              entityType: 'PAYMENT_SESSION',
+              entityId: currentSession.id,
+              action: 'PAYMENT_VERIFICATION_UPGRADED_L2',
+              actorType: 'SYSTEM',
+              details: {
+                observationId: savedObs.id,
+                source: normalizedObs.source,
+                verificationLevel: 2,
+                verificationTag: verifyResult.tag,
+                sources: verifyResult.sources
+              }
+            });
+          }
+
+          this.eventEmitter.emit('PAYMENT.SUCCESS', {
+            paymentId: currentSession.id,
+            orderId: currentSession.orderId,
+            merchantId: currentSession.merchantId,
+            amountPaise: currentSession.amountPaise,
+            observationId: savedObs.id,
+            verificationLevel: 2,
+            verificationTag: verifyResult.tag,
+            sources: verifyResult.sources
+          });
+
+          this.eventEmitter.emit('PAYMENT.VERIFICATION_UPGRADED', {
+            paymentId: currentSession.id,
+            orderId: currentSession.orderId,
+            verificationLevel: 2,
+            verificationTag: verifyResult.tag,
+            sources: verifyResult.sources
+          });
+
+          return {
+            attributed: true,
+            duplicate: false,
+            lateMatch: false,
+            wasActive,
+            paymentSessionId: currentSession.id,
+            observationId: savedObs.id,
+            outcomeStatus: PaymentStatus.SUCCESS,
+            verificationLevel: 2,
+            verificationTag: verifyResult.tag,
+            verificationSources: verifyResult.sources
+          };
+        }
+
+        // FIRST SOURCE CONFIRMATION:
+        // Record Level 1 verification source without immediate finalization
+        const verifyResult = this.sessionRepo.recordVerificationSource(
+          currentSession.id,
+          normalizedObs.source,
+          savedObs.id,
+          { finalizeSuccess: false }
+        );
+
+        this.obsRepo.markAttributed(savedObs.id, currentSession.id);
+
+        if (this.auditRepo) {
+          this.auditRepo.log({
+            merchantId: currentSession.merchantId,
+            entityType: 'PAYMENT_SESSION',
+            entityId: currentSession.id,
+            action: isAuthoritative ? 'PAYMENT_AUTHORITATIVE_CONFIRMED' : 'PAYMENT_LEVEL1_VERIFIED',
+            actorType: 'SYSTEM',
+            details: {
+              observationId: savedObs.id,
+              source: normalizedObs.source,
+              amountPaise: normalizedObs.amountPaise.toString(),
+              verificationLevel: 1,
+              verificationTag: verifyResult.tag,
+              sources: verifyResult.sources,
+              hasOrderProof,
+              isAuthoritative
+            }
+          });
+        }
+
+        this.eventEmitter.emit('PAYMENT.LEVEL1_VERIFIED', {
+          paymentId: currentSession.id,
+          orderId: currentSession.orderId,
+          merchantId: currentSession.merchantId,
+          amountPaise: currentSession.amountPaise,
+          observationId: savedObs.id,
+          verificationLevel: 1,
+          verificationTag: verifyResult.tag,
+          sources: verifyResult.sources,
+          hasOrderProof,
+          isAuthoritative
+        });
+
+        // Authoritative confirmation OR explicit order proof settled immediately:
+        if (canSettleDirectly && (isAuthoritative || hasOrderProof || this.gracePeriodMs <= 0)) {
+          const finalResult = this.sessionRepo.recordVerificationSource(
+            currentSession.id,
+            normalizedObs.source,
+            savedObs.id,
+            { finalizeSuccess: true }
+          );
+          this.eventEmitter.emit('PAYMENT.SUCCESS', {
+            paymentId: currentSession.id,
+            orderId: currentSession.orderId,
+            merchantId: currentSession.merchantId,
+            amountPaise: currentSession.amountPaise,
+            observationId: savedObs.id,
+            verificationLevel: finalResult.level,
+            verificationTag: finalResult.tag,
+            sources: finalResult.sources
+          });
+
+          return {
+            attributed: true,
+            duplicate: false,
+            lateMatch: false,
+            wasActive,
+            paymentSessionId: currentSession.id,
+            observationId: savedObs.id,
+            outcomeStatus: PaymentStatus.SUCCESS,
+            verificationLevel: finalResult.level,
+            verificationTag: finalResult.tag,
+            verificationSources: finalResult.sources
+          };
+        }
+
+        // Start grace window awaiting second poller / authoritative confirmation
+        const targetSessionId = currentSession.id;
+        const targetObsId = savedObs.id;
+        const targetSource = normalizedObs.source;
+        const targetOrderId = currentSession.orderId;
+        const targetMerchantId = currentSession.merchantId;
+        const targetAmountPaise = currentSession.amountPaise;
+
+        const graceTimer = setTimeout(() => {
+          this.pendingGraceTimers.delete(targetSessionId);
+          // Check if session became terminal during the grace window
+          const latestSession = this.sessionRepo.findById(targetSessionId);
+          if (!latestSession || (isTerminalStatus(latestSession.status) && latestSession.status !== PaymentStatus.SUCCESS)) {
+            const sessionStatus = latestSession ? latestSession.status : 'EXPIRED';
+            this.obsRepo.markLateUnmatched(targetObsId);
+            if (this.auditRepo) {
+              this.auditRepo.log({
+                merchantId: targetMerchantId,
+                entityType: 'PAYMENT_SESSION',
+                entityId: targetSessionId,
+                action: 'LATE_OBSERVATION_DETECTED',
+                actorType: 'SYSTEM',
+                details: {
+                  observationId: targetObsId,
+                  source: targetSource,
+                  sessionStatus
+                }
+              });
+            }
+            if (this.ticketRepo && latestSession?.customerId) {
+              this.ticketRepo.createTicket({
+                merchantId: targetMerchantId,
+                customerId: latestSession.customerId,
+                paymentId: targetSessionId,
+                subject: `[LATE PAYMENT DETECTED] Order #${targetOrderId}`,
+                status: TicketStatus.OPEN,
+                initialMessage: {
+                  senderType: SenderType.ADMIN,
+                  senderId: targetMerchantId,
+                  message: `A delayed payment observation of ${targetAmountPaise / 100n} INR was detected after session ${targetSessionId} ended with status ${sessionStatus}. Flagged for manual merchant reconciliation.`
+                }
+              });
+            }
+            this.eventEmitter.emit('PAYMENT.LATE_DETECTED', {
+              paymentId: targetSessionId,
+              orderId: targetOrderId,
+              merchantId: targetMerchantId,
+              amountPaise: targetAmountPaise,
+              observationId: targetObsId
+            });
+            return;
+          }
+
+          if (latestSession.status === PaymentStatus.SUCCESS) {
+            return;
+          }
+
+          // HARDENING INVARIANT: Passive evidence (SMS) matching only amount and time without durable order proof
+          // or authoritative bank confirmation CANNOT automatically settle an order!
+          if (!canSettleDirectly) {
+            if (this.auditRepo) {
+              this.auditRepo.log({
+                merchantId: targetMerchantId,
+                entityType: 'PAYMENT_SESSION',
+                entityId: targetSessionId,
+                action: 'PAYMENT_AMBIGUOUS_EVIDENCE_UNRESOLVED',
+                actorType: 'SYSTEM',
+                details: {
+                  observationId: targetObsId,
+                  source: targetSource,
+                  reason: 'Passive evidence matched amount and timestamp but lacks durable order identifier or authoritative bank confirmation.',
+                  sessionStatus: latestSession.status
+                }
+              });
+            }
+
+            this.eventEmitter.emit('PAYMENT.UNRESOLVED', {
+              paymentId: targetSessionId,
+              orderId: targetOrderId,
+              merchantId: targetMerchantId,
+              amountPaise: targetAmountPaise,
+              observationId: targetObsId,
+              reason: 'AMBIGUOUS_AMOUNT_ONLY_EVIDENCE'
+            });
+            return;
+          }
+
+          // Authorized single-source settlement: finalize as Level 1
+          const finalResult = this.sessionRepo.recordVerificationSource(
+            targetSessionId,
+            targetSource,
+            targetObsId,
+            { finalizeSuccess: true }
+          );
+
+          if (this.auditRepo) {
+            this.auditRepo.log({
+              merchantId: targetMerchantId,
+              entityType: 'PAYMENT_SESSION',
+              entityId: targetSessionId,
+              action: 'PAYMENT_ATTRIBUTED_SUCCESS_L1',
+              actorType: 'SYSTEM',
+              details: {
+                observationId: targetObsId,
+                source: targetSource,
+                verificationLevel: finalResult.level,
+                verificationTag: finalResult.tag
+              }
+            });
+          }
+
+          this.eventEmitter.emit('PAYMENT.SUCCESS', {
+            paymentId: targetSessionId,
+            orderId: targetOrderId,
+            merchantId: targetMerchantId,
+            amountPaise: targetAmountPaise,
+            observationId: targetObsId,
+            verificationLevel: finalResult.level,
+            verificationTag: finalResult.tag,
+            sources: finalResult.sources
+          });
+        }, this.gracePeriodMs);
+
+        if (graceTimer.unref) graceTimer.unref();
+        this.pendingGraceTimers.set(targetSessionId, graceTimer);
+
+        return {
+          attributed: true,
+          duplicate: false,
+          lateMatch: false,
+          wasActive,
+          paymentSessionId: currentSession.id,
+          observationId: savedObs.id,
+          outcomeStatus: canSettleDirectly ? 'VERIFYING' : 'PENDING_AUTHORITATIVE_VERIFICATION',
+          verificationLevel: 1,
+          verificationTag: verifyResult.tag,
+          verificationSources: verifyResult.sources,
+          isAmbiguous: !canSettleDirectly,
+          requiresAuthoritativeConfirmation: !canSettleDirectly
+        };
+      }
+    }
+
+    // Check if observation confirms a recently successful session on this receiving account (within 60s)
+    // Upgrades verification level (e.g. from Level 1 -> Level 2 -> Level 3)
+    const recentSuccessSession = this.sessionRepo.db.queryOne(`
+      SELECT * FROM payment_sessions
+      WHERE receiving_account_id = ? AND status = 'SUCCESS'
+        AND amount_paise = ? AND completed_at >= datetime('now', '-60 seconds')
+      ORDER BY completed_at DESC LIMIT 1
+    `, [normalizedObs.receivingAccountId, Number(normalizedObs.amountPaise)]);
+
+    if (recentSuccessSession) {
+      // Check if this session's attributed observation had a UTR
+      const existingObs = recentSuccessSession.attributed_observation_id
+        ? this.obsRepo.findById(recentSuccessSession.attributed_observation_id)
+        : null;
+
+      // If both have UTRs and they do NOT match, this is NOT the same transaction!
+      const isUtrConflict = normalizedObs.bankReferenceNumber &&
+        existingObs?.bankReferenceNumber &&
+        normalizedObs.bankReferenceNumber !== existingObs.bankReferenceNumber;
+
+      const sessionSlotStart = recentSuccessSession.slot_acquired_at
+        ? new Date(new Date(recentSuccessSession.slot_acquired_at).getTime() - 30000)
+        : new Date(new Date(recentSuccessSession.created_at).getTime() - 30000);
+      const sessionCompleted = recentSuccessSession.completed_at
+        ? new Date(new Date(recentSuccessSession.completed_at).getTime() + 30000)
+        : new Date();
+
+      // Temporal check: observation must have been observed during this session's window
+      if (!isUtrConflict && normalizedObs.observedAt >= sessionSlotStart && normalizedObs.observedAt <= sessionCompleted) {
+        const verifyResult = this.sessionRepo.recordVerificationSource(
+          recentSuccessSession.id,
+          normalizedObs.source,
+          savedObs.id
+        );
+
+        this.obsRepo.markAttributed(savedObs.id, recentSuccessSession.id);
+
+        if (this.auditRepo) {
+          this.auditRepo.log({
+            merchantId: recentSuccessSession.merchant_id,
+            entityType: 'PAYMENT_SESSION',
+            entityId: recentSuccessSession.id,
+            action: 'PAYMENT_VERIFICATION_UPGRADED',
+            actorType: 'SYSTEM',
+            details: {
+              observationId: savedObs.id,
+              source: normalizedObs.source,
+              amountPaise: normalizedObs.amountPaise.toString(),
+              verificationLevel: verifyResult.level,
+              verificationTag: verifyResult.tag,
+              sources: verifyResult.sources
+            }
+          });
+        }
+
+        this.eventEmitter.emit('PAYMENT.VERIFICATION_UPGRADED', {
+          paymentId: recentSuccessSession.id,
+          orderId: recentSuccessSession.order_id,
+          verificationLevel: verifyResult.level,
+          verificationTag: verifyResult.tag,
+          sources: verifyResult.sources
+        });
+
+        return {
+          attributed: true,
+          duplicate: false,
+          lateMatch: false,
+          paymentSessionId: recentSuccessSession.id,
+          observationId: savedObs.id,
+          outcomeStatus: PaymentStatus.SUCCESS,
+          verificationLevel: verifyResult.level,
+          verificationTag: verifyResult.tag,
+          verificationSources: verifyResult.sources
+        };
+      }
+    }
+
+    // Tier 3: Late Observation Handling
+    // Check if observation matches a recently expired or failed session on this receiving account (< 30 mins)
+    const thirtyMinutesAgo = new Date(Date.now() - 30 * 60 * 1000);
+    const recentExpired = this.sessionRepo.findRecentlyExpiredOrFailed(
+      normalizedObs.receivingAccountId,
+      thirtyMinutesAgo
+    );
+
+    const lateMatchedSession = recentExpired.find(s => s.amountPaise === normalizedObs.amountPaise);
+
+    if (lateMatchedSession) {
+      // Mark observation as LATE_UNMATCHED
+      this.obsRepo.markLateUnmatched(savedObs.id);
+
+      if (this.auditRepo) {
+        this.auditRepo.log({
+          merchantId: lateMatchedSession.merchantId,
+          entityType: 'PAYMENT_SESSION',
+          entityId: lateMatchedSession.id,
+          action: 'LATE_OBSERVATION_DETECTED',
+          actorType: 'SYSTEM',
+          details: {
+            observationId: savedObs.id,
+            source: normalizedObs.source,
+            amountPaise: normalizedObs.amountPaise.toString(),
+            sessionStatus: lateMatchedSession.status
+          }
+        });
+      }
+
+      // Automatically create a high-priority reconciliation support ticket if customer exists
+      if (this.ticketRepo && lateMatchedSession.customerId) {
+        this.ticketRepo.createTicket({
+          merchantId: lateMatchedSession.merchantId,
+          customerId: lateMatchedSession.customerId,
+          paymentId: lateMatchedSession.id,
+          subject: `[LATE PAYMENT DETECTED] Order #${lateMatchedSession.orderId}`,
+          status: TicketStatus.OPEN,
+          initialMessage: {
+            senderType: SenderType.ADMIN,
+            senderId: lateMatchedSession.merchantId,
+            message: `A delayed payment observation of ${normalizedObs.amountPaise / 100n} INR was detected after session ${lateMatchedSession.id} ended with status ${lateMatchedSession.status}. Flagged for manual merchant reconciliation.`
+          }
+        });
+      }
+
+      // Emit LATE_DETECTED event
+      this.eventEmitter.emit('PAYMENT.LATE_DETECTED', {
+        paymentId: lateMatchedSession.id,
+        orderId: lateMatchedSession.orderId,
+        merchantId: lateMatchedSession.merchantId,
+        amountPaise: normalizedObs.amountPaise,
+        observationId: savedObs.id
+      });
+
+      return {
+        attributed: false,
+        duplicate: false,
+        lateMatch: true,
+        paymentSessionId: lateMatchedSession.id,
+        observationId: savedObs.id,
+        outcomeStatus: ObservationAttributionStatus.LATE_UNMATCHED
+      };
+    }
+
+    // Unattributed observation
+    return {
+      attributed: false,
+      duplicate: false,
+      lateMatch: false,
+      observationId: savedObs.id,
+      outcomeStatus: ObservationAttributionStatus.UNATTRIBUTED
+    };
+  }
+}

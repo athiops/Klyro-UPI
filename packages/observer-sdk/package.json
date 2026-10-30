@@ -1,0 +1,10 @@
+{
+  "name": "@klyro/observer-sdk",
+  "version": "1.0.0",
+  "description": "SDK for submitting observations to KLYRO UPI Payment Detection Core",
+  "type": "module",
+  "main": "./src/index.js",
+  "dependencies": {
+    "@klyro/common": "*"
+  }
+}
