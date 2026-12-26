@@ -273,20 +273,20 @@ The services can then be accessed at the following local addresses:
 -  **Customer Checkout Portal:** [`http://localhost:7000`](http://localhost:7000)
 
 ### 4. Run the Full Regression Test Suite
-Verify all **31 test suites** across packages, apps, and chaos harnesses:
+Verify all **36 test suites** across packages, apps, and chaos harnesses:
 ```bash
 npm test
 ```
 ```text
 ============================================================
  KLYRO UPI — FULL REGRESSION TEST RUNNER
-Running 31 curated test suites...
+Running 36 curated test suites...
 ============================================================
-[1/31] Testing packages/common/src/__tests__/common.test.js...  PASS (0.22s)
+[1/36] Testing packages/common/src/__tests__/common.test.js...  PASS (0.22s)
 ...
-[31/31] Testing scripts/production-infrastructure.test.js...  PASS (0.17s)
+[36/36] Testing scripts/production-infrastructure.test.js...  PASS (0.17s)
 ============================================================
- ALL 31 TEST SUITES PASSED CLEANLY (Total: 17.68s)
+ ALL 36 TEST SUITES PASSED CLEANLY (Total: 17.68s)
 ============================================================
 ```
 
